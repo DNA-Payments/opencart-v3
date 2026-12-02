@@ -129,7 +129,8 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
     $content = file_get_contents('php://input');
     $response = json_decode($content, TRUE);
 
-    $this->log('notification', $content);
+    // Log only what is needed to trace the callback: no card or 3-D Secure data (PCI DSS).
+    $this->log('notification', $this->callbackSummary($response));
 
     if (!$response) {
       return $this->log('error', 'No JSON response');
@@ -139,8 +140,6 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
     if (!$this->isValidSignature($response, $this->getClientSecret())) {
       return $this->log('error', 'not valid signature');
     }
-
-    $this->sendAnalytics();
 
     // This integration uses an existing OpenCart order as its payment attempt.
     // Do not let OpenCart's integer cast alias a different signed invoice.
@@ -157,6 +156,12 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
       return $this->log('error', 'Unknown DNA Payments order');
     }
 
+    // A repeated or late callback must not touch an order that has already been
+    // processed (paid, cancelled, refunded, ...): only orders still awaiting payment.
+    if (!in_array((int)$order_info['order_status_id'], array(0, (int)$this->config->get('config_order_status_id')), true)) {
+      return $this->log('notification', 'Order ' . $order_id . ' already processed (status ' . $order_info['order_status_id'] . '), callback ignored');
+    }
+
     if ($response['success'] === false) {
       return $this->log('error', 'Payment failed for order ' . $order_id);
     }
@@ -169,6 +174,11 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
 
     // settled and transactionState are NOT included in the callback HMAC.
     $transaction = $this->getTransaction($response['id']);
+    if ($transaction === false) {
+      // DNA API unreachable or failing: answer with an error so DNA retries the callback.
+      $this->response->addHeader($this->request->server['SERVER_PROTOCOL'] . ' 503 Service Unavailable');
+      return $this->log('error', 'DNA API unavailable, order ' . $order_id . ' left pending for retry');
+    }
     if (!is_array($transaction) || !isset($transaction['invoiceId'], $transaction['transactionState'], $transaction['payoutAmount'])
       || $transaction['invoiceId'] !== $invoice
       || $transaction['transactionState'] !== 'CHARGE'
@@ -178,6 +188,23 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
     }
 
     $this->model_checkout_order->addOrderHistory($order_id, $this->config->get('payment_dna_payments_order_status_paid_id'), '', TRUE);
+
+    // After the order is processed, so telemetry can never delay or break it.
+    $this->sendAnalytics();
+  }
+
+  private function callbackSummary($response)
+  {
+    if (!is_array($response)) {
+      return 'invalid JSON';
+    }
+    $summary = array();
+    foreach (array('id', 'invoiceId', 'amount', 'currency', 'success', 'errorCode', 'paymentMethod') as $field) {
+      if (isset($response[$field]) && is_scalar($response[$field])) {
+        $summary[$field] = $response[$field];
+      }
+    }
+    return json_encode($summary);
   }
 
   private function orderAmount($amount, $order)
@@ -211,16 +238,22 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
     return (ltrim($parts[1], '0') ?: '0') . '.' . str_pad(substr($fraction, 0, $precision), $precision, '0');
   }
 
+  // Returns the transaction, null when DNA has no matching transaction,
+  // or false when the DNA API could not be reached.
   private function getTransaction($id)
   {
     $token = $this->getApiToken();
     if ($token === null) {
-      return null;
+      return false;
     }
     $is_test_mode = $this->config->get('payment_dna_payments_test_mode') == '1';
     $url = ($is_test_mode ? 'https://test-api.dnapayments.com' : 'https://api.dnapayments.com')
       . '/transaction/' . rawurlencode($id) . '/search';
-    return $this->sendGet($url, $token);
+    $result = $this->sendGet($url, $token);
+    if ($result['error'] || $result['status'] >= 500) {
+      return false;
+    }
+    return $result['status'] >= 200 && $result['status'] < 300 && is_array($result['body']) ? $result['body'] : null;
   }
 
   // Access token for the DNA web API (transaction lookup, telemetry).
@@ -250,8 +283,11 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
       CURLOPT_HTTPHEADER => array('Accept: application/json', 'Authorization: Bearer ' . $token)
     ));
     $body = curl_exec($ch);
-    $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $result = !curl_errno($ch) && $status >= 200 && $status < 300 ? json_decode($body, TRUE) : null;
+    $result = array(
+      'error' => curl_errno($ch) !== 0,
+      'status' => (int)curl_getinfo($ch, CURLINFO_HTTP_CODE),
+      'body' => json_decode((string)$body, TRUE)
+    );
     curl_close($ch);
     return $result;
   }
@@ -323,7 +359,9 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
 
       $this->sendTelemetry($token, $data, $is_test_mode);
 
-      file_put_contents($hash_file, $hash);
+      if (file_put_contents($hash_file, $hash) === false) {
+        $this->log('analytics error', 'Could not write ' . $hash_file);
+      }
     } catch (\Throwable $e) {
       $this->log('analytics error', $e->getMessage());
     }
@@ -331,9 +369,8 @@ class ControllerExtensionPaymentDNAPayments extends Controller {
 
   private function getAnalyticsData($is_test_mode)
   {
-    $host = !empty($this->request->server['HTTP_HOST'])
-      ? $this->request->server['HTTP_HOST']
-      : parse_url(HTTPS_SERVER, PHP_URL_HOST);
+    // From the store configuration, not from the request's Host header.
+    $host = parse_url(HTTPS_SERVER, PHP_URL_HOST);
 
     return array(
       'integrationType' => $this->config->get('payment_dna_payments_type') == '1' ? 'hosted' : 'embedded',
